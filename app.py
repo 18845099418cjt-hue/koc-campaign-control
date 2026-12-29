@@ -292,13 +292,22 @@ with st.sidebar:
 if source_mode == "上传三家机构文件":
     uploads = uploads if "uploads" in locals() else []
     if not uploads:
-        st.info("请在左侧上传三家机构 Excel。上传后会显示完整的单页看板。")
-        st.stop()
-    if len(uploads) != 3:
-        st.warning(f"当前上传 {len(uploads)} 个文件。正式比较建议固定为 3 家机构。")
-    payloads = tuple((file.getvalue(), st.session_state.get(f"agency_{i}", Path(file.name).stem)) for i, file in enumerate(uploads))
-    ad, koc, config, checks = cached_sources(payloads)
-    data_signature = hashlib.sha1("|".join(f"{agency}:{hashlib.sha1(payload).hexdigest()}" for payload, agency in payloads).encode()).hexdigest()[:10]
+        st.info("还没有上传文件。你可以直接在下方空白表格中粘贴或输入三家机构数据，也可以先上传 Excel。")
+        ad = pd.DataFrame(columns=STANDARD_AD_COLUMNS)
+        koc = pd.DataFrame(columns=STANDARD_KOC_COLUMNS)
+        config = pd.DataFrame([
+            ["机构A", np.nan, 0.8] + [np.nan] * 8 + ["可直接编辑机构名称、人数和 KPI 目标"],
+            ["机构B", np.nan, 0.8] + [np.nan] * 8 + ["可直接编辑机构名称、人数和 KPI 目标"],
+            ["机构C", np.nan, 0.8] + [np.nan] * 8 + ["可直接编辑机构名称、人数和 KPI 目标"],
+        ], columns=AGENCY_CONFIG_COLUMNS)
+        checks = pd.DataFrame()
+        data_signature = "empty-upload"
+    else:
+        if len(uploads) != 3:
+            st.warning(f"当前上传 {len(uploads)} 个文件。正式比较建议固定为 3 家机构。")
+        payloads = tuple((file.getvalue(), st.session_state.get(f"agency_{i}", Path(file.name).stem)) for i, file in enumerate(uploads))
+        ad, koc, config, checks = cached_sources(payloads)
+        data_signature = hashlib.sha1("|".join(f"{agency}:{hashlib.sha1(payload).hexdigest()}" for payload, agency in payloads).encode()).hexdigest()[:10]
 else:
     baseline_payload = BASELINE.read_bytes()
     ad, legacy_koc, config, checks = cached_full_workbook(baseline_payload, "内部基线")
@@ -322,8 +331,8 @@ with st.expander("数据输入与机构 KPI 配置", expanded=(source_mode == "�
     config = st.data_editor(config, num_rows="dynamic", use_container_width=True, hide_index=True, key="agency_config_editor")
     config = normalize_inputs(ad, koc, config)[2]
 
-with st.expander("直接编辑三家机构明细（修改后自动重算）", expanded=False):
-    st.caption("可直接修改费用、曝光、互动、投稿链接、自然 / Boost、KPI目标等字段。编辑后下方所有指标会立即更新；Source字段用于追溯，已锁定不可编辑。")
+with st.expander("直接编辑三家机构明细（修改后自动重算）", expanded=True):
+    st.caption("双击单元格即可修改；也可以从 Excel 复制多行粘贴。修改费用、曝光、互动、投稿链接、自然 / Boost、KPI目标后，下方所有指标会立即更新。Source字段用于追溯，已锁定不可编辑。")
     if st.button("恢复本次导入的原始数据", key=f"reset_detail_{data_signature}"):
         for key in (f"koc_detail_editor_{data_signature}", f"ad_detail_editor_{data_signature}"):
             st.session_state.pop(key, None)
