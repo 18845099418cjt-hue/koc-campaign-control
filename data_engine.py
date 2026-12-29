@@ -200,12 +200,13 @@ def read_workbook(source: Any, agency: str | None = None) -> tuple[pd.DataFrame,
                 save = to_number(row.get(_find_col(table.columns, "saves")))
                 eng = to_number(row.get(_find_col(table.columns, "engagement")))
                 views = to_number(row.get(_find_col(table.columns, "impressions")))
+                fee = to_number(row.get(_find_col(table.columns, "cost_incl")))
                 post_type = _clean_text(row.get(_find_col(table.columns, "post_type"), ""))
                 koc_rows.append({
                     "Agency": agency_name, "Period": _clean_text(row.get(_find_col(table.columns, "post_date"), "")),
                     "Campaign": sheet, "KOC_Name": name, "Platform": "Instagram", "Post_URL": url,
                     "Post_Type": "Boost" if any(x in post_type.lower() for x in ("boost", "〇", "o")) else "自然/其他",
-                    "Cost_HKD": np.nan, "Boost_Fee_HKD": np.nan, "Impressions": views, "Views": views,
+                    "Cost_HKD": fee, "Boost_Fee_HKD": fee if "Boost" in post_type else np.nan, "Impressions": views, "Views": views,
                     "Likes": like, "Comments": comment, "Shares": share, "Saves": save,
                     "Engagement": eng if eng is not None else sum(x or 0 for x in (like, comment, share, save)),
                     "Product_Views": np.nan, "Add_to_Cart": np.nan, "Purchases": np.nan,
@@ -341,6 +342,69 @@ AGENCY_CONFIG_COLUMNS = [
 
 KPI_RULE_COLUMNS = ["Agency", "Scope", "Metric", "Target", "Direction", "Period", "Notes"]
 
+# Agency files frequently use Chinese labels instead of the canonical template
+# headers.  These aliases are applied before the standard sheets are cleaned so
+# the fee column is not silently discarded.
+STANDARD_ALIASES = {
+    "Agency": ["Agency", "机构", "机构名称", "代理商", "agency name"],
+    "Period": ["Period", "周期", "统计周期", "月份", "日期"],
+    "Campaign": ["Campaign", "活动", "活动名称", "Campaign Name", "项目名称"],
+    "Line_Item": ["Line_Item", "广告项目", "项目", "内容", "广告内容", "KOC"],
+    "KOC_ID": ["KOC_ID", "KOC ID", "KOCID", "账号ID", "博主ID", "达人ID"],
+    "KOC_Name": ["KOC_Name", "KOC名称", "KOC昵称", "昵称", "博主", "达人昵称", "Name"],
+    "Post_URL": ["Post_URL", "投稿链接", "贴文链接", "IG贴文链接", "帖子链接", "链接", "Link"],
+    "Post_Date": ["Post_Date", "投稿日期", "发布日期", "发布时间", "日期"],
+    "Delivery_Type": ["Delivery_Type", "投放类型", "内容类型", "自然/Boost", "自然投稿", "类型", "Boost"],
+    "Platform": ["Platform", "平台", "社交平台"],
+    "Content_Type": ["Content_Type", "内容类型", "合作内容类型", "形式"],
+    "Impressions": ["Impressions", "曝光", "曝光量", "自然曝光", "Boost曝光", "展示量", "IMP"],
+    "Clicks": ["Clicks", "点击", "点击量", "点击数"],
+    "Likes": ["Likes", "点赞", "点赞数"],
+    "Comments": ["Comments", "评论", "评论数"],
+    "Shares": ["Shares", "分享", "转发", "分享数"],
+    "Saves": ["Saves", "收藏", "收藏数"],
+    "Engagement": ["Engagement", "互动", "互动量", "互动总量"],
+    "KPI_Target": ["KPI_Target", "KPI目标", "目标", "目标值"],
+    "Boost_Basis": ["Boost_Basis", "Boost口径", "累计/增量", "数据口径"],
+    "Cost_Incl_AC_HKD": ["费用", "费用HKD", "费用（HKD）", "合作费用", "广告费用", "含AC费用", "总费用", "Cost", "Cost HKD", "Cost_HKD"],
+    "Cost_Excl_AC_HKD": ["不含AC费用", "费用（不含AC）", "Cost Excl AC", "Cost_Excl_AC_HKD"],
+    "Cost_HKD": ["费用", "费用HKD", "费用（HKD）", "合作费用", "KOC费用", "自然投稿费用", "自然投稿合作费用", "Organic费用", "Boost费用", "Boost Fee", "Cost", "Cost HKD", "Cost_HKD"],
+    "Boost_Fee_HKD": ["Boost费用", "Boost Fee", "Boost Fee HKD", "投流费用", "投放费用"],
+}
+
+
+def _coalesce_numeric_columns(df: pd.DataFrame, names: list[str]) -> pd.Series:
+    result = pd.Series(np.nan, index=df.index, dtype="float64")
+    for name in names:
+        if name in df.columns:
+            result = result.combine_first(_num_series(df[name]))
+    return result
+
+
+def _apply_standard_aliases(df: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+    """Map common agency labels to canonical fields without changing the source."""
+    df = df.copy()
+    normalized = {_norm(c): c for c in df.columns}
+    for target in columns:
+        if target in df.columns and df[target].notna().any():
+            continue
+        candidates = []
+        for alias in STANDARD_ALIASES.get(target, [target]):
+            actual = normalized.get(_norm(alias))
+            if actual is not None:
+                candidates.append(actual)
+        # For numeric fee columns, coalesce all matching candidates row by row.
+        if target in {"Cost_Incl_AC_HKD", "Cost_Excl_AC_HKD", "Cost_HKD", "Boost_Fee_HKD"} and candidates:
+            df[target] = _coalesce_numeric_columns(df, candidates)
+        elif target not in df.columns and candidates:
+            df[target] = df[candidates[0]]
+    # If an agency supplies separate Boost Fee and the main KOC fee is blank,
+    # use the Boost fee on Boost rows so cost metrics remain usable.
+    if "Cost_HKD" in df.columns and "Boost_Fee_HKD" in df.columns:
+        boost_mask = df.get("Delivery_Type", pd.Series("", index=df.index)).astype(str).str.contains("boost|投流", case=False, na=False)
+        df.loc[boost_mask, "Cost_HKD"] = _num_series(df.loc[boost_mask, "Cost_HKD"]).fillna(_num_series(df.loc[boost_mask, "Boost_Fee_HKD"]))
+    return df
+
 
 def _standard_frame(xls: pd.ExcelFile, sheet: str, columns: list[str], source_name: str) -> pd.DataFrame:
     try:
@@ -348,6 +412,7 @@ def _standard_frame(xls: pd.ExcelFile, sheet: str, columns: list[str], source_na
     except Exception:
         return pd.DataFrame(columns=columns)
     df.columns = [str(c).strip() for c in df.columns]
+    df = _apply_standard_aliases(df, columns)
     for col in columns:
         if col not in df.columns:
             df[col] = np.nan
@@ -533,6 +598,7 @@ def _standard_frame(xls: pd.ExcelFile, sheet: str, columns: list[str], source_na
     except Exception:
         return pd.DataFrame(columns=columns)
     df.columns = [str(c).strip() for c in df.columns]
+    df = _apply_standard_aliases(df, columns)
     for col in columns:
         if col not in df.columns:
             df[col] = np.nan
