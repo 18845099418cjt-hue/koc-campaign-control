@@ -230,35 +230,77 @@ def history_frame():
     return pd.DataFrame(rows)
 
 
-# ----------------------------- data source -----------------------------
+@st.cache_data(show_spinner=False)
+def cached_template_bytes():
+    """Keep the empty template out of the rerun path."""
+    return make_template_bytes()
+
+
+@st.cache_data(show_spinner=False)
+def cached_full_workbook(payload: bytes, agency: str):
+    """Parse an uploaded workbook once per file content and agency name."""
+    return read_workbook_full(BytesIO(payload), agency)
+
+
+@st.cache_data(show_spinner=False)
+def cached_sources(payloads: tuple[tuple[bytes, str], ...]):
+    """Parse the three agency workbooks once, then reuse the normalized tables."""
+    frames = [cached_full_workbook(payload, agency) for payload, agency in payloads]
+    ads = [x[0] for x in frames if not x[0].empty]
+    kocs = [x[1] for x in frames if not x[1].empty]
+    configs = [x[2] for x in frames if not x[2].empty]
+    audits = [x[3] for x in frames if not x[3].empty]
+    return (
+        pd.concat(ads, ignore_index=True) if ads else pd.DataFrame(columns=STANDARD_AD_COLUMNS),
+        pd.concat(kocs, ignore_index=True) if kocs else pd.DataFrame(columns=STANDARD_KOC_COLUMNS),
+        pd.concat(configs, ignore_index=True) if configs else pd.DataFrame(columns=AGENCY_CONFIG_COLUMNS),
+        pd.concat(audits, ignore_index=True) if audits else pd.DataFrame(),
+    )
+
+
+@st.cache_data(show_spinner=False)
+def cached_report_bytes(koc_summary, agency_kpi, ad, koc_detail, checks_auto):
+    out = BytesIO()
+    with pd.ExcelWriter(out, engine="openpyxl") as writer:
+        koc_summary.to_excel(writer, sheet_name="KOC_Summary", index=False)
+        agency_kpi.to_excel(writer, sheet_name="Agency_Summary", index=False)
+        if not ad.empty:
+            ad.to_excel(writer, sheet_name="Ad_Master", index=False)
+        koc_detail.drop(columns=["Member_Post_URL"], errors="ignore").to_excel(writer, sheet_name="KOC_Summary_No_Links", index=False)
+        koc_detail.to_excel(writer, sheet_name="KOC_Detail", index=False)
+        checks_auto.to_excel(writer, sheet_name="Anomaly_Check", index=False)
+    return out.getvalue()
+
+
+# ----------------------------- single-page dashboard -----------------------------
 st.title("KOC Campaign Control")
 st.caption("三家机构统一数据底表 · Organic / Boost 分析 · KPI 达成率 · 每周报告")
 
 with st.sidebar:
     st.markdown("<div class='eyebrow'>KOC CAMPAIGN CONTROL</div>", unsafe_allow_html=True)
-    page = st.radio("导航", ["总览", "机构对比", "KOC排名", "Organic vs Boost", "数据检查", "历史比较", "模板与导出"], label_visibility="collapsed")
-    st.divider()
     source_options = ["当前工作簿基线", "上传三家机构文件"] if BASELINE.exists() else ["上传三家机构文件"]
     source_mode = st.radio("数据源", source_options, index=0)
     period = st.text_input("统计周期", value=datetime.now().strftime("%Y-%m-%d"))
-    st.caption("建议每周用 YYYY-Wxx 或 YYYY-MM-DD 保存一次快照。")
+    st.caption("上传后页面会自动刷新。建议每周用 YYYY-Wxx 或 YYYY-MM-DD 保存快照。")
+    if source_mode == "上传三家机构文件":
+        uploads = st.file_uploader("上传三家机构 Excel", type=["xlsx", "xls"], accept_multiple_files=True)
+        if uploads:
+            for i, file in enumerate(uploads):
+                st.text_input(f"文件 {i + 1} 机构名称", value=Path(file.name).stem, key=f"agency_{i}")
 
 if source_mode == "上传三家机构文件":
-    uploads = st.file_uploader("上传三家机构 Excel", type=["xlsx", "xls"], accept_multiple_files=True)
+    uploads = uploads if "uploads" in locals() else []
     if not uploads:
-        st.info("请上传机构文件，或切换到当前工作簿基线查看结构预览。")
+        st.info("请在左侧上传三家机构 Excel。上传后会显示完整的单页看板。")
         st.stop()
     if len(uploads) != 3:
-        st.warning(f"当前上传 {len(uploads)} 个文件。正式比较建议固定为3家机构。")
-    sources = []
-    for i, file in enumerate(uploads):
-        default = Path(file.name).stem
-        agency_name = st.text_input(f"文件 {i + 1} 机构名称", value=default, key=f"agency_{i}")
-        sources.append((file, agency_name))
-    ad, koc, config, checks = combine_sources_full(sources)
+        st.warning(f"当前上传 {len(uploads)} 个文件。正式比较建议固定为 3 家机构。")
+    payloads = tuple((file.getvalue(), st.session_state.get(f"agency_{i}", Path(file.name).stem)) for i, file in enumerate(uploads))
+    ad, koc, config, checks = cached_sources(payloads)
 else:
-    ad, legacy_koc, config, checks = read_workbook_full(BASELINE, "内部基线")
-    # The current reference workbook contains partial KOC tabs, not the three-agency input set.
+    baseline_payload = BASELINE.read_bytes()
+    ad, legacy_koc, config, checks = cached_full_workbook(baseline_payload, "内部基线")
+    # The reference workbook has partial KOC tabs, not the final three-agency input set.
     koc = legacy_koc.iloc[0:0].copy()
     config = pd.DataFrame([
         ["机构A", np.nan, np.nan] + [np.nan] * 8 + ["待上传三家机构KPI目标"],
@@ -268,11 +310,14 @@ else:
 
 ad, koc, config = normalize_inputs(ad, koc, config)
 
-# Allow the user to correct agency names, headcount and targets without editing code.
-if page in {"机构对比", "模板与导出"}:
-    with st.expander("机构配置：名称、人数及各自 KPI 目标", expanded=(source_mode == "当前工作簿基线")):
-        config = st.data_editor(config, num_rows="dynamic", use_container_width=True, hide_index=True, key="agency_config_editor")
-        config = normalize_inputs(ad, koc, config)[2]
+st.markdown("<div class='eyebrow'>EXECUTIVE OVERVIEW</div>", unsafe_allow_html=True)
+st.header("Q4 KOC效果总览")
+st.caption("单页滚动式看板：先看总览，再看机构、Organic / Boost、KOC排名、数据检查和导出。会员投稿链接只保留在明细层。")
+
+with st.expander("数据输入与机构 KPI 配置", expanded=(source_mode == "当前工作簿基线")):
+    st.caption("机构人数不同可以直接填写；每家机构的 KPI 目标独立计算。")
+    config = st.data_editor(config, num_rows="dynamic", use_container_width=True, hide_index=True, key="agency_config_editor")
+    config = normalize_inputs(ad, koc, config)[2]
 
 koc_detail = koc.copy()
 koc_summary = koc_rollup(koc_detail)
@@ -290,87 +335,53 @@ total_cpe = safe_ratio(total_cost, total_eng)
 if source_mode == "当前工作簿基线":
     st.warning("当前为内部工作簿基线预览。正式机构对比需要上传三家机构的 KOC / 广告原始文件，并补充每家机构自己的 KPI 目标。")
 
-if page == "总览":
-    st.markdown("<div class='eyebrow'>EXECUTIVE OVERVIEW</div>", unsafe_allow_html=True)
-    st.header("Q4 KOC效果总览")
-    st.caption("费用、曝光、互动和 KPI 达成率来自同一周期的三家机构底表。会员投稿链接只保留在明细层。")
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("合作机构", fmt(config["Agency"].replace("", np.nan).nunique()))
-    c2.metric("KOC人数", fmt(koc_summary["KOC_Key"].nunique() if not koc_summary.empty else 0))
-    c3.metric("总费用", f"HK$ {fmt(total_cost)}")
-    c4.metric("总曝光", fmt(total_imp))
-    c5.metric("整体CPM", fmt(total_cpm, 2))
-    c6.metric("整体KPI达成", pct(overall))
-    left, right = st.columns([1.45, 1])
-    with left:
-        if not agency_kpi.empty:
-            display = agency_kpi[["Agency", "KOC人数", "总费用", "总曝光", "总互动", "KPI达成率", "KPI状态"]].copy()
-            st.markdown("<div class='section-card'><div class='eyebrow'>AGENCY SCORECARD</div><h3>三家机构 KPI Scorecard</h3>", unsafe_allow_html=True)
-            st.dataframe(display.style.format({"总费用": "HK$ {:,.0f}", "总曝光": "{:,.0f}", "总互动": "{:,.0f}", "KPI达成率": "{:.1%}"}), use_container_width=True, hide_index=True)
-            st.markdown("</div>", unsafe_allow_html=True)
-    with right:
-        if not koc_detail.empty:
-            mix = koc_detail.groupby("Delivery_Type", dropna=False).agg(曝光=("Impressions", "sum"), 互动=("Engagement", "sum")).reset_index()
-            plot_bar(mix, "Delivery_Type", ["曝光", "互动"], "Organic 与 Boost 贡献")
-        elif not ad_campaign.empty:
-            plot_bar(ad_campaign.head(8), "Campaign", ["曝光", "互动"], "活动表现")
-    if not ad_agency.empty:
-        st.markdown("<div class='section-card'><div class='eyebrow'>AD BASELINE</div><h3>广告项目基线</h3>", unsafe_allow_html=True)
-        st.dataframe(ad_agency.round(3), use_container_width=True, hide_index=True)
-        st.markdown("</div>", unsafe_allow_html=True)
+c1, c2, c3, c4, c5, c6 = st.columns(6)
+c1.metric("合作机构", fmt(config["Agency"].replace("", np.nan).nunique()))
+c2.metric("KOC人数", fmt(koc_summary["KOC_Key"].nunique() if not koc_summary.empty else 0))
+c3.metric("总费用", f"HK$ {fmt(total_cost)}")
+c4.metric("总曝光", fmt(total_imp))
+c5.metric("整体CPM", fmt(total_cpm, 2))
+c6.metric("整体KPI达成", pct(overall))
 
-elif page == "机构对比":
-    st.markdown("<div class='eyebrow'>AGENCY COMPARISON</div>", unsafe_allow_html=True)
-    st.header("机构效果对比")
-    st.caption("每家机构使用自己的 KOC 人数和 KPI 目标。人数不同不会直接改变达成率，但会用于人均效率比较。")
-    if agency_kpi.empty:
-        st.info("暂无机构 KOC 数据。请上传三家机构文件，并在 Agency_Config 中填写目标。")
-    else:
-        st.dataframe(agency_kpi.round(4), use_container_width=True, hide_index=True)
-        chart = agency_kpi[["Agency", "KPI达成率"]].dropna()
-        if not chart.empty:
-            plot_bar(chart, "Agency", ["KPI达成率"], "机构整体 KPI 达成率")
-        cols = st.columns(3)
-        for i, (_, row) in enumerate(agency_kpi.iterrows()):
-            with cols[i % 3]:
-                status = row.get("KPI状态", "待配置")
-                color = "badge-ok" if status == "达标" else ("badge-bad" if status == "未达标" else "badge-neutral")
-                st.markdown(f"<div class='section-card'><div class='eyebrow'>{row['Agency']}</div><h3>{status}</h3><p class='subtle'>KOC人数：{fmt(row.get('KOC人数'))}　投稿：{fmt(row.get('投稿数'))}</p><p><b>总曝光</b>　{fmt(row.get('总曝光'))}<br><b>总互动</b>　{fmt(row.get('总互动'))}<br><b>总费用</b>　HK$ {fmt(row.get('总费用'))}<br><b>KPI达成率</b>　{pct(row.get('KPI达成率'))}</p></div>", unsafe_allow_html=True)
-        detail_cols = [c for c in agency_kpi.columns if c.endswith("达成率") and c != "KPI达成率"]
-        if detail_cols:
-            detail = agency_kpi[["Agency"] + detail_cols].melt("Agency", var_name="KPI", value_name="达成率").dropna()
-            plot_bar(detail, "Agency", ["达成率"], "各机构分项 KPI 达成率")
+st.divider()
+st.markdown("<div class='eyebrow'>AGENCY COMPARISON</div>", unsafe_allow_html=True)
+st.header("三家机构效果对比")
+if agency_kpi.empty:
+    st.info("暂无机构 KOC 数据。上传三家机构文件后会自动显示比较结果。")
+else:
+    display = agency_kpi[["Agency", "KOC人数", "投稿数", "总费用", "总曝光", "总互动", "KPI达成率", "KPI状态"]].copy()
+    st.dataframe(display.style.format({"总费用": "HK$ {:,.0f}", "总曝光": "{:,.0f}", "总互动": "{:,.0f}", "KPI达成率": "{:.1%}"}), use_container_width=True, hide_index=True)
+    chart = agency_kpi[["Agency", "KPI达成率"]].dropna()
+    if not chart.empty:
+        plot_bar(chart, "Agency", ["KPI达成率"], "机构整体 KPI 达成率")
 
-elif page == "KOC排名":
-    st.markdown("<div class='eyebrow'>KOC PERFORMANCE</div>", unsafe_allow_html=True)
-    st.header("KOC个人表现排名")
-    if koc_summary.empty:
-        st.info("当前工作簿没有完整的逐条 KOC 数据。上传后可按曝光、互动、CPM、CPE和KPI达成率排序。")
-    else:
-        metric = st.selectbox("排名指标", ["Total_Impressions", "Total_Engagement", "CPM", "CPE", "KPI_Attainment"], format_func=lambda x: {"Total_Impressions":"总曝光", "Total_Engagement":"总互动", "CPM":"CPM（低优先）", "CPE":"CPE（低优先）", "KPI_Attainment":"KPI达成率"}[x])
-        ascending = metric in {"CPM", "CPE"}
-        rank = koc_summary.sort_values(metric, ascending=ascending).head(20)
-        st.dataframe(rank.round(4), use_container_width=True, hide_index=True)
-        plot_bar(rank.head(10), "KOC_Name", [metric], "TOP 10 KOC")
-
-elif page == "Organic vs Boost":
-    st.markdown("<div class='eyebrow'>ORGANIC / BOOST</div>", unsafe_allow_html=True)
-    st.header("自然投稿与 Boost 分析")
-    st.caption("Boost 数据必须填写累计或增量口径。口径不明的记录会进入异常清单，不直接并入正式结论。")
-    if koc_detail.empty:
-        st.info("暂无 KOC 明细。")
-    else:
-        mix = koc_detail.groupby(["Agency", "Delivery_Type"], dropna=False).agg(投稿数=("Post_URL", "nunique"), 费用=("Cost_HKD", "sum"), 曝光=("Impressions", "sum"), 互动=("Engagement", "sum")).reset_index()
-        mix["CPM"] = np.where(mix["曝光"] > 0, mix["费用"] / mix["曝光"] * 1000, np.nan)
-        mix["CPE"] = np.where(mix["互动"] > 0, mix["费用"] / mix["互动"], np.nan)
-        st.dataframe(mix.round(4), use_container_width=True, hide_index=True)
-        plot_bar(mix, "Agency", ["曝光", "互动"], "各机构 Organic / Boost 贡献")
-        st.subheader("Boost明细")
+st.divider()
+st.markdown("<div class='eyebrow'>ORGANIC / BOOST</div>", unsafe_allow_html=True)
+st.header("自然投稿与 Boost 分析")
+if koc_detail.empty:
+    st.info("暂无 KOC 明细。上传后会显示 Organic / Boost 贡献、成本和明细。")
+else:
+    mix = koc_detail.groupby(["Agency", "Delivery_Type"], dropna=False).agg(投稿数=("Post_URL", "nunique"), 费用=("Cost_HKD", "sum"), 曝光=("Impressions", "sum"), 互动=("Engagement", "sum")).reset_index()
+    mix["CPM"] = np.where(mix["曝光"] > 0, mix["费用"] / mix["曝光"] * 1000, np.nan)
+    mix["CPE"] = np.where(mix["互动"] > 0, mix["费用"] / mix["互动"], np.nan)
+    st.dataframe(mix.round(4), use_container_width=True, hide_index=True)
+    plot_bar(mix, "Agency", ["曝光", "互动"], "各机构 Organic / Boost 贡献")
+    with st.expander("查看 Boost 明细"):
         st.dataframe(koc_detail[koc_detail["Delivery_Type"].str.contains("Boost", na=False)].drop(columns=["Member_Post_URL"], errors="ignore").round(4), use_container_width=True, hide_index=True)
 
-elif page == "数据检查":
-    st.markdown("<div class='eyebrow'>DATA QUALITY</div>", unsafe_allow_html=True)
-    st.header("数据质量检查")
+st.divider()
+st.markdown("<div class='eyebrow'>KOC PERFORMANCE</div>", unsafe_allow_html=True)
+st.header("KOC个人表现排名")
+if koc_summary.empty:
+    st.info("当前没有完整的逐条 KOC 数据。上传后可按曝光、互动、CPM、CPE和 KPI 达成率排序。")
+else:
+    metric = st.selectbox("排名指标", ["Total_Impressions", "Total_Engagement", "CPM", "CPE", "KPI_Attainment"], format_func=lambda x: {"Total_Impressions":"总曝光", "Total_Engagement":"总互动", "CPM":"CPM（低优先）", "CPE":"CPE（低优先）", "KPI_Attainment":"KPI达成率"}[x])
+    rank = koc_summary.sort_values(metric, ascending=metric in {"CPM", "CPE"}).head(20)
+    st.dataframe(rank.round(4), use_container_width=True, hide_index=True)
+    plot_bar(rank.head(10), "KOC_Name", [metric], "TOP 10 KOC")
+
+st.divider()
+with st.expander("数据质量检查", expanded=False):
     st.caption("程序标记问题，原始数据保留，人工确认后再进入正式报告。")
     st.dataframe(checks_auto, use_container_width=True, hide_index=True)
     if not checks.empty:
@@ -379,30 +390,19 @@ elif page == "数据检查":
     with st.expander("原始明细预览"):
         st.dataframe(koc_detail, use_container_width=True, hide_index=True)
 
-elif page == "历史比较":
-    st.markdown("<div class='eyebrow'>HISTORY</div>", unsafe_allow_html=True)
-    st.header("历史周期比较")
+with st.expander("历史周期比较", expanded=False):
     hist = history_frame()
     if hist.empty:
-        st.info("尚未保存历史快照。完成一次导入后，在“模板与导出”点击保存快照。")
+        st.info("尚未保存历史快照。请在下方模板与导出区保存一次快照。")
     else:
         st.dataframe(hist, use_container_width=True, hide_index=True)
         plot_line(hist.sort_values("保存时间"), "周期", "曝光", "历史曝光趋势")
 
-elif page == "模板与导出":
-    st.markdown("<div class='eyebrow'>TEMPLATE / EXPORT</div>", unsafe_allow_html=True)
-    st.header("模板与报告输出")
-    st.write("模板包含三家机构配置、广告项目、KOC明细、KPI规则、字段字典和使用说明。会员投稿链接只保留在明细层。")
-    st.download_button("下载三家机构标准模板", data=make_template_bytes(), file_name="三家机构KOC广告效果模板.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
-    report = BytesIO()
-    with pd.ExcelWriter(report, engine="openpyxl") as writer:
-        koc_summary.to_excel(writer, sheet_name="KOC_Summary", index=False)
-        agency_kpi.to_excel(writer, sheet_name="Agency_Summary", index=False)
-        if not ad.empty: ad.to_excel(writer, sheet_name="Ad_Master", index=False)
-        koc_detail.drop(columns=["Member_Post_URL"], errors="ignore").to_excel(writer, sheet_name="KOC_Summary_No_Links", index=False)
-        koc_detail.to_excel(writer, sheet_name="KOC_Detail", index=False)
-        checks_auto.to_excel(writer, sheet_name="Anomaly_Check", index=False)
-    st.download_button("下载自动化效果报告", data=report.getvalue(), file_name=f"Q4_KOC效果报告_{period}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+with st.expander("模板与报告导出", expanded=False):
+    st.write("模板包含三家机构配置、广告项目、KOC明细、KPI规则、字段字典和使用说明。")
+    st.download_button("下载三家机构标准模板", data=cached_template_bytes(), file_name="三家机构KOC广告效果模板.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
+    report_bytes = cached_report_bytes(koc_summary, agency_kpi, ad, koc_detail, checks_auto)
+    st.download_button("下载自动化效果报告", data=report_bytes, file_name=f"Q4_KOC效果报告_{period}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     if st.button("保存本周期历史快照", type="secondary"):
         folder = save_snapshot(ad, koc_detail, agency_kpi, period)
         st.success(f"已保存：{folder}")
