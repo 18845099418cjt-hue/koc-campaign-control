@@ -4,6 +4,7 @@ from io import BytesIO
 from pathlib import Path
 from datetime import datetime
 import json
+import hashlib
 import os
 
 import numpy as np
@@ -297,9 +298,11 @@ if source_mode == "上传三家机构文件":
         st.warning(f"当前上传 {len(uploads)} 个文件。正式比较建议固定为 3 家机构。")
     payloads = tuple((file.getvalue(), st.session_state.get(f"agency_{i}", Path(file.name).stem)) for i, file in enumerate(uploads))
     ad, koc, config, checks = cached_sources(payloads)
+    data_signature = hashlib.sha1("|".join(f"{agency}:{hashlib.sha1(payload).hexdigest()}" for payload, agency in payloads).encode()).hexdigest()[:10]
 else:
     baseline_payload = BASELINE.read_bytes()
     ad, legacy_koc, config, checks = cached_full_workbook(baseline_payload, "内部基线")
+    data_signature = hashlib.sha1(baseline_payload).hexdigest()[:10]
     # The reference workbook has partial KOC tabs, not the final three-agency input set.
     koc = legacy_koc.iloc[0:0].copy()
     config = pd.DataFrame([
@@ -319,6 +322,36 @@ with st.expander("数据输入与机构 KPI 配置", expanded=(source_mode == "�
     config = st.data_editor(config, num_rows="dynamic", use_container_width=True, hide_index=True, key="agency_config_editor")
     config = normalize_inputs(ad, koc, config)[2]
 
+with st.expander("直接编辑三家机构明细（修改后自动重算）", expanded=False):
+    st.caption("可直接修改费用、曝光、互动、投稿链接、自然 / Boost、KPI目标等字段。编辑后下方所有指标会立即更新；Source字段用于追溯，已锁定不可编辑。")
+    if st.button("恢复本次导入的原始数据", key=f"reset_detail_{data_signature}"):
+        for key in (f"koc_detail_editor_{data_signature}", f"ad_detail_editor_{data_signature}"):
+            st.session_state.pop(key, None)
+        st.rerun()
+    st.subheader("KOC全量明细（含三家机构）")
+    koc_editor_disabled = [c for c in ["Source_File", "Source_Sheet", "Source_Row"] if c in koc.columns]
+    koc_detail = st.data_editor(
+        koc.copy(),
+        num_rows="dynamic",
+        height=420,
+        use_container_width=True,
+        hide_index=True,
+        disabled=koc_editor_disabled,
+        key=f"koc_detail_editor_{data_signature}",
+    )
+    st.subheader("广告项目全量明细（含三家机构）")
+    ad_editor_disabled = [c for c in ["Source_File", "Source_Sheet", "Source_Row"] if c in ad.columns]
+    ad_detail = st.data_editor(
+        ad.copy(),
+        num_rows="dynamic",
+        height=360,
+        use_container_width=True,
+        hide_index=True,
+        disabled=ad_editor_disabled,
+        key=f"ad_detail_editor_{data_signature}",
+    )
+
+ad, koc, config = normalize_inputs(ad_detail, koc_detail, config)
 koc_detail = koc.copy()
 koc_summary = koc_rollup(koc_detail)
 agency_kpi = agency_kpi_rollup(koc_detail, config)
