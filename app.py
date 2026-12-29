@@ -362,6 +362,9 @@ with st.expander("直接编辑三家机构明细（修改后自动重算）", ex
 
 ad, koc, config = normalize_inputs(ad_detail, koc_detail, config)
 koc_detail = koc.copy()
+koc_fee_count = int(koc_detail["Cost_HKD"].notna().sum()) if "Cost_HKD" in koc_detail else 0
+if not koc_detail.empty:
+    st.caption(f"费用识别：{koc_fee_count:,} / {len(koc_detail):,} 条 KOC 明细已读取费用。Organic 未提供投放类型时已自动归类为自然投稿。")
 koc_summary = koc_rollup(koc_detail)
 agency_kpi = agency_kpi_rollup(koc_detail, config)
 ad_agency = summarize_ad(ad, ["Agency"]) if not ad.empty else pd.DataFrame()

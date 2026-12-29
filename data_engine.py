@@ -30,7 +30,7 @@ KOC_COLUMNS = [
 ALIASES: dict[str, list[str]] = {
     "line_item": ["项目", "項目", "内容", "内容项目", "内容/项目", "广告项目", "KOC"],
     "campaign": ["campaign", "活动", "活动名称", "项目名称", "campaign name"],
-    "cost_incl": ["费用（AC含む）", "費用（AC含む）", "费用AC含む", "cost incl ac", "费用", "費用"],
+    "cost_incl": ["费用（AC含む）", "費用（AC含む）", "费用AC含む", "cost incl ac", "费用", "費用", "費用（AC費別）"],
     "cost_excl": ["费用（AC费别）", "費用（AC費別）", "费用AC費別", "cost excl ac"],
     "impressions": ["imp", "impressions", "表示回数", "曝光", "曝光量", "views", "Views 閲覧数", "閲覧数"],
     "clicks": ["clicks", "click", "点击", "点击数", "クリック回数"],
