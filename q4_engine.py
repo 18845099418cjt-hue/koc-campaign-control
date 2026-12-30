@@ -459,3 +459,35 @@ def input_template_bytes() -> bytes:
         pd.DataFrame(columns=DETAIL_COLUMNS).to_excel(writer, sheet_name="Boost_Detail", index=False)
         pd.DataFrame(columns=TARGET_COLUMNS).to_excel(writer, sheet_name="KPI_Targets", index=False)
     return out.getvalue()
+
+
+def working_copy_bytes(full_detail: pd.DataFrame, targets: pd.DataFrame, agencies: list[str]) -> bytes:
+    """Save editable inputs for continuation on another computer."""
+    out = BytesIO()
+    with pd.ExcelWriter(out, engine="openpyxl") as writer:
+        normalize_detail(full_detail).to_excel(writer, sheet_name="Working_Detail", index=False)
+        normalize_targets(targets).to_excel(writer, sheet_name="KPI_Targets", index=False)
+        pd.DataFrame({"Agency": agencies}).to_excel(writer, sheet_name="Agency_Order", index=False)
+        pd.DataFrame({"说明": ["在另一台电脑打开看板，上传此文件到「恢复工作副本」。",
+                                 "工作副本保留所有明细、KPI目标和 Included 勾选状态。",
+                                 "每次在网页修改后，请重新下载工作副本；网页会话不是永久数据库。"]}).to_excel(writer, sheet_name="使用说明", index=False)
+    return out.getvalue()
+
+
+def read_working_copy(payload: bytes) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+    """Restore a working copy or a previously downloaded report."""
+    xls = pd.ExcelFile(BytesIO(payload))
+    detail_sheet = "Working_Detail" if "Working_Detail" in xls.sheet_names else "三家机构全量明细"
+    target_sheet = "KPI_Targets" if "KPI_Targets" in xls.sheet_names else "机构KPI目标"
+    if detail_sheet not in xls.sheet_names or target_sheet not in xls.sheet_names:
+        raise ValueError("文件缺少工作明细或 KPI 目标表。请上传本看板导出的工作副本或 Excel 报告。")
+    detail = normalize_detail(pd.read_excel(xls, sheet_name=detail_sheet))
+    targets = normalize_targets(pd.read_excel(xls, sheet_name=target_sheet))
+    if "Agency_Order" in xls.sheet_names:
+        order = pd.read_excel(xls, sheet_name="Agency_Order")
+        agencies = [str(x).strip() for x in order.get("Agency", pd.Series(dtype=str)).dropna() if str(x).strip()]
+    else:
+        agencies = list(dict.fromkeys(targets["Agency"].tolist()))
+    if len(agencies) != 3 or len(set(agencies)) != 3:
+        raise ValueError("工作副本必须包含三个不同的机构名称。")
+    return detail, targets, agencies

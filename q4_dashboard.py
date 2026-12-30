@@ -13,7 +13,7 @@ from q4_engine import (
     BOOST_METRICS, DETAIL_COLUMNS, LABELS, METRICS, NUMERIC_DETAIL,
     ORGANIC_METRICS, TARGET_COLUMNS, actuals, input_template_bytes,
     normalize_detail, normalize_targets, quality_checks, read_agency_workbook,
-    report_bytes, scorecard,
+    read_working_copy, report_bytes, scorecard, working_copy_bytes,
 )
 
 
@@ -25,6 +25,16 @@ def _read(payload: bytes, agency: str, filename: str):
 @st.cache_data(show_spinner=False)
 def _report(detail: pd.DataFrame, targets: pd.DataFrame, agencies: tuple[str, ...], full_detail: pd.DataFrame):
     return report_bytes(detail, targets, list(agencies), full_detail)
+
+
+@st.cache_data(show_spinner=False)
+def _working_copy(detail: pd.DataFrame, targets: pd.DataFrame, agencies: tuple[str, ...]):
+    return working_copy_bytes(detail, targets, list(agencies))
+
+
+@st.cache_data(show_spinner=False)
+def _restore(payload: bytes):
+    return read_working_copy(payload)
 
 
 def _blank_detail(agencies: list[str]) -> pd.DataFrame:
@@ -102,45 +112,64 @@ def main():
 
     with st.sidebar:
         st.markdown("<div class='eyebrow'>KOC CAMPAIGN CONTROL</div>", unsafe_allow_html=True)
-        st.subheader("三家机构数据")
+        st.subheader("跨电脑继续编辑")
+        saved_file = st.file_uploader("恢复工作副本或之前下载的报告", type=["xlsx"], key="working_copy_upload")
+        st.caption("在另一台电脑上传工作副本，即可恢复明细、KPI 和统计勾选状态。")
+        st.divider()
         agency_names = []
         uploads = []
-        for i in range(3):
-            name = st.text_input(f"机构 {i + 1} 名称", value=f"机构{chr(65+i)}", key=f"agency_name_{i}").strip()
-            agency_names.append(name or f"机构{chr(65+i)}")
-            uploads.append(st.file_uploader(f"机构 {i + 1} Excel", type=["xlsx", "xls"], key=f"agency_upload_{i}"))
+        if saved_file is None:
+            st.subheader("三家机构数据")
+            for i in range(3):
+                name = st.text_input(f"机构 {i + 1} 名称", value=f"机构{chr(65+i)}", key=f"agency_name_{i}").strip()
+                agency_names.append(name or f"机构{chr(65+i)}")
+                uploads.append(st.file_uploader(f"机构 {i + 1} Excel", type=["xlsx", "xls"], key=f"agency_upload_{i}"))
+        else:
+            st.success("已选择工作副本；下方会显示恢复后的三家机构。")
         st.divider()
         st.download_button("下载三家机构输入模板", input_template_bytes(), "三家机构KOC输入模板.xlsx")
         st.caption("支持你现有 Q4 圣诞工作簿的 KOC Performance、KOC Ad Boost，以及标准输入表。")
 
     st.title("Q4 圣诞 KOC 效果看板")
     st.caption("三家机构 · Organic / Boosting · KPI / 実績 / 達成 · 全量 KOC 明细")
-    if len(set(agency_names)) != 3:
-        st.error("三家机构名称必须不同，请先在左侧修改。")
-        st.stop()
-
-    detail_parts, target_parts, audit_parts = [], [], []
-    hashes = []
-    for agency, file in zip(agency_names, uploads):
-        if file is None:
-            hashes.append(f"{agency}:empty")
-            continue
-        payload = file.getvalue()
-        hashes.append(f"{agency}:{hashlib.sha256(payload).hexdigest()}")
-        detail, targets, audit = _read(payload, agency, file.name)
-        detail_parts.append(detail)
-        target_parts.append(targets)
-        audit_parts.append(audit)
-    source_key = hashlib.sha256("|".join(hashes).encode()).hexdigest()[:12]
-    detail_base = pd.concat(detail_parts, ignore_index=True) if detail_parts else _blank_detail(agency_names)
-    targets_base = _fill_targets(pd.concat(target_parts, ignore_index=True) if target_parts else pd.DataFrame(columns=TARGET_COLUMNS), agency_names)
-    audit = pd.concat(audit_parts, ignore_index=True) if audit_parts else pd.DataFrame()
-    if not all(uploads):
-        st.info(f"已上传 {sum(f is not None for f in uploads)} / 3 家机构。未上传的机构可以先在下方直接输入明细和 KPI；整体结果会标为当前已录入数据。")
+    if saved_file is not None:
+        payload = saved_file.getvalue()
+        try:
+            detail_base, targets_base, agency_names = _restore(payload)
+        except Exception as exc:
+            st.error(f"无法恢复工作副本：{exc}")
+            st.stop()
+        source_key = hashlib.sha256(payload).hexdigest()[:12]
+        audit = pd.DataFrame()
+        source_label = "工作副本"
+        st.caption("已恢复机构：" + " · ".join(agency_names))
+    else:
+        if len(set(agency_names)) != 3:
+            st.error("三家机构名称必须不同，请先在左侧修改。")
+            st.stop()
+        detail_parts, target_parts, audit_parts = [], [], []
+        hashes = []
+        for agency, file in zip(agency_names, uploads):
+            if file is None:
+                hashes.append(f"{agency}:empty")
+                continue
+            payload = file.getvalue()
+            hashes.append(f"{agency}:{hashlib.sha256(payload).hexdigest()}")
+            detail, targets, audit = _read(payload, agency, file.name)
+            detail_parts.append(detail)
+            target_parts.append(targets)
+            audit_parts.append(audit)
+        source_key = hashlib.sha256("|".join(hashes).encode()).hexdigest()[:12]
+        detail_base = pd.concat(detail_parts, ignore_index=True) if detail_parts else _blank_detail(agency_names)
+        targets_base = _fill_targets(pd.concat(target_parts, ignore_index=True) if target_parts else pd.DataFrame(columns=TARGET_COLUMNS), agency_names)
+        audit = pd.concat(audit_parts, ignore_index=True) if audit_parts else pd.DataFrame()
+        source_label = f"机构原始文件 {sum(f is not None for f in uploads)} 个"
+        if not all(uploads):
+            st.info(f"已上传 {sum(f is not None for f in uploads)} / 3 家机构。未上传的机构可以先在下方直接输入明细和 KPI；整体结果会标为当前已录入数据。")
 
     st.markdown("<div class='eyebrow'>01 / DATA INPUT</div>", unsafe_allow_html=True)
     st.header("机构数据与 KPI 目标")
-    st.caption("双击单元格可修改，也可从 Excel 复制多行粘贴。导入后修改只保存在当前浏览器会话，请下载报告保存。")
+    st.caption("双击单元格可修改，也可从 Excel 复制多行粘贴。修改只保存在当前浏览器会话；换电脑前请下载工作副本。")
     with st.expander("三家机构 KPI 目标（每机构 Organic 和 Boosting 各一行）", expanded=True):
         target_edited = st.data_editor(targets_base, num_rows="fixed", hide_index=True, width="stretch", key=f"targets_{source_key}")
     with st.expander("三家机构 KOC 全量明细（含费用、EC、店铺、链接）", expanded=True):
@@ -153,7 +182,7 @@ def main():
     detail = full_detail[full_detail["Included"]].copy()
     targets = normalize_targets(target_edited)
     valid_fee = int(detail["Fee_Excl_AC_HKD"].notna().sum()) if not detail.empty else 0
-    st.caption(f"当前纳入统计 {len(detail):,} / {len(full_detail):,} 条 KOC 明细 · 已识别不含 AC 费用 {valid_fee:,} 条 · 来源文件 {sum(f is not None for f in uploads)} 个")
+    st.caption(f"当前纳入统计 {len(detail):,} / {len(full_detail):,} 条 KOC 明细 · 已识别不含 AC 费用 {valid_fee:,} 条 · 来源：{source_label}")
 
     st.divider()
     st.markdown("<div class='eyebrow'>02 / EXECUTIVE OVERVIEW</div>", unsafe_allow_html=True)
@@ -218,5 +247,7 @@ def main():
     st.markdown("<div class='eyebrow'>06 / EXPORT</div>", unsafe_allow_html=True)
     st.header("下载三家机构汇总报告")
     st.caption("报告含整体 Organic、整体 Boosting、每机构两张 KPI 表、全量明细、目标和异常检查。")
+    st.download_button("下载可继续编辑的工作副本", _working_copy(full_detail, targets, tuple(agency_names)), "Q4_KOC_工作副本.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     st.download_button("下载 Excel 报告", _report(detail, targets, tuple(agency_names), full_detail), "Q4_三家机构_KOC效果报告.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
